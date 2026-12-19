@@ -7,6 +7,10 @@ Run this INSIDE the DroidDeck guest (e.g. `droiddeckctl guest -- python3
 
 Idempotent: a second run prints ALREADY_PATCHED and changes nothing.
 The original droiddeck-fex is backed up once (never overwritten).
+
+NOTE (not persistent): on a DroidDeck App cold start, SessionFiles.stage()
+re-stages /usr/local/bin/* from /usr/local/.droiddeck-staged and reverts this
+patch. For a fix that survives an App restart use set_game_preload.py instead.
 """
 import argparse
 import os

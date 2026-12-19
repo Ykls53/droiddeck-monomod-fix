@@ -2,7 +2,7 @@
 
 [中文](#中文) | [English](#english)
 
-Fix for MonoMod/Harmony-based mod loaders in **DroidDeck** (Steam on Android, FEX-Emu x86_64 container): MonoMod misdetects the container as Android and throws `NotImplementedException`, so every Harmony patch fails and mods never load. A tiny `LD_PRELOAD` shim makes the game process see `/data` and `/system/build.prop` as missing, so MonoMod takes the normal Linux path.
+Fix for MonoMod/Harmony-based mod loaders in **DroidDeck** (Steam on Android, FEX-Emu x86_64 container): MonoMod misdetects the container as Android and throws `NotImplementedException`, so every Harmony patch fails and mods never load. A tiny `LD_PRELOAD` shim makes the game process see `/data` and `/system/build.prop` as missing, so MonoMod takes the normal Linux path. The shim is enabled **per game, persistently**, through DroidDeck's own per-game environment store — it survives a full App restart and a session restart.
 
 ---
 
@@ -48,13 +48,29 @@ OSKind.Android => throw new NotImplementedException(),
 
 5. 结果：任何 Harmony/MonoMod 补丁第一次访问 `PlatformTriple.Current` 就炸，依赖它的 mod 加载器（RitsuLib 等）初始化失败。MonoMod.Core 被打包进 `0Harmony.dll`，没有独立 DLL 可替换。
 
-已排除（实测无效）：libgcc 预加载、`/tmp` noexec、在 rootfs 里造 `/system` 目录（容器 `/system` 固定映射 Android 真实路径）、改 Steam `localconfig.vdf` 的 LaunchOptions 或 `game-environment.json` 的 `LD_PRELOAD`（Steam/DroidDeck 会重写）、`droiddeckctl env set --persistent LD_PRELOAD=...`（会让会话启动失败）。
+已排除（实测无效）：libgcc 预加载、`/tmp` noexec、在 rootfs 里造 `/system` 目录（容器 `/system` 固定映射 Android 真实路径）、`droiddeckctl env set --persistent LD_PRELOAD=...`（会话起不来，`GUEST_EXIT 141`）、改 Steam `localconfig.vdf` 的 LaunchOptions（Steam 退出写回）、手改 guest 的 `/root/.config/droiddeck/game-environment.json`（每次会话启动被 App 重写）、直接改 rootfs 的 `/etc/ld.so.preload`（每次游戏启动被 `droiddeck-fex` 的 `install_preloads()` 重写）、改 `~/.local/share/Steam/compatibilitytools.d/droiddeck-fex/droiddeck-fex-tool`（每次游戏启动被 `/usr/local/bin/steam-compatibility` 的 `build_fex_tool()` 重写）。
 
 ### 方案
 
 - **`sts2hide.c` → `libsts2hide.so`**：LD_PRELOAD 影子库（x86_64，17 KB）。hook `stat/lstat/fstatat/statx/access/faccessat/open/open64/__xstat64/__lxstat64/__fxstatat64/__xstat/__lxstat/__fxstatat`，**只对精确路径 `/data`（允许尾斜杠）和 `/system/build.prop` 返回 `ENOENT`**。`STS2HIDE_DEBUG=1` 时向 stderr 打印命中日志。
-- **`patch_droiddeck_fex.py`**：给容器里的 `/usr/local/bin/droiddeck-fex`（DroidDeck 的游戏启动器 python 脚本）打补丁——在 `game_environment()` 的 `apply_config` 一行之后，**按 appid** 给 `env["LD_PRELOAD"]` 追加影子库路径。幂等；首次运行把原文件备份到 `/root/sts2hide-backup/droiddeck-fex.bak`（不覆盖已有备份）。
+- **`set_game_preload.py`（推荐，持久化）**：往 DroidDeck App 自己的 per-game 环境变量存储 `<filesDir>/game-environment.json`（容器内看是 `/data/user/0/com.droiddeck.launcher/files/game-environment.json`）里写 `games["<appid>"]["LD_PRELOAD"]`。App 每次会话启动都会 `GameEnvironmentStore.publish()` 把它合并默认值后发布到 guest 的 `/root/.config/droiddeck/game-environment.json`，`droiddeck-fex` 启动游戏时 `game_environment()` → `apply_config()` 按 `SteamAppId` 把该键注入游戏进程。所以 **App 完全退出重开（冷启动）、会话重启都还在**；不碰任何会被 App 重新 stage 的 `/usr/local/bin/*` 脚本。
+- **`patch_droiddeck_fex.py`（临时/调试用，不持久）**：给容器里的 `/usr/local/bin/droiddeck-fex`（DroidDeck 的游戏启动器 python 脚本）打补丁——在 `game_environment()` 的 `apply_config` 一行之后，**按 appid** 给 `env["LD_PRELOAD"]` 追加影子库路径。幂等；首次运行把原文件备份到 `/root/sts2hide-backup/droiddeck-fex.bak`（不覆盖已有备份）。注意：**App 冷启动时 `SessionFiles.stage()` 会按 `/usr/local/.droiddeck-staged` 清单重新 stage `/usr/local/bin/*`，补丁会被还原**——这是“App 完全退出后重开又红了”的原因。只适合当次会话内调试。
 - **`probe/`**：.NET 探针工程（net8.0），用来在容器里验证 `Directory.Exists("/data")` 从 `True` 变成 `False`。
+
+### 为什么之前“重开 App 又红了”（踩坑记录）
+
+| 尝试 | 结果 | 原因 |
+|---|---|---|
+| 给 `/usr/local/bin/droiddeck-fex` 打补丁 | 当次会话有效；**App 完全退出再开就失效** | App 冷启动重新 stage `/usr/local/bin/*`（`SessionFiles.stage()` + `/usr/local/.droiddeck-staged` 清单，按 `size mtime 可执行` 判定） |
+| 改 `compatibilitytools.d/droiddeck-fex/droiddeck-fex-tool` | 每次游戏启动被还原 | `/usr/local/bin/steam-compatibility` 的 `build_fex_tool()` 每次用模板重写 |
+| 改 rootfs `/etc/ld.so.preload` 或预载库 | 每次游戏启动被还原 | `droiddeck-fex` 的 `install_preloads()` 重写 |
+| `droiddeckctl env set --persistent LD_PRELOAD=...` | 会话启动失败 `GUEST_EXIT 141` | 与 native-guest hook 冲突 |
+| 手改 guest `/root/.config/droiddeck/game-environment.json` | 被重写 | App 的 `GameEnvironmentStore.publish()` 覆盖 |
+| **写 App 私有 `<filesDir>/game-environment.json`** | **App 冷启动后仍生效（实测）** | App 把它当自己的设置源，每次会话启动主动发布 |
+
+实测（2026-12-20）：`droiddeckctl app restart`（`am force-stop` + 重开，`/usr/local/bin/droiddeck-fex` 已被还原为原版 md5 `beb22e0158b561f335e5596d5f0b1eae`）→ `start steam --wait` → `launch 2868840`：FEX 进程 `LD_PRELOAD` 含（映射后的）`/root/sts2hide/libsts2hide.so` 且 `maps` 里有 `libsts2hide.so`；`godot.log` 中 `NotImplementedException`=0、`PlatformTriple`=0，RitsuLib `Applying 784 patches...`，主菜单“已加载 15 个模组”。
+
+注意：`apply_config` 对同名 key 是**整个替换**，所以 `LD_PRELOAD` 的值必须带上会话原有的三项（`libddsession.so`、`libfakeinput.so`、`libddnatv-hook.so`）；`set_game_preload.py` 的 `--base auto`（默认）会自动从当前 guest 进程环境里的 `LD_PRELOAD` 取。路径 `/root/sts2hide/libsts2hide.so` 写进配置即可，guest 启动链会把它映射成 `/data/data/com.droiddeck.launcher/files/linuxfs/root/sts2hide/libsts2hide.so`。
 
 ### 用法
 
@@ -67,48 +83,63 @@ OSKind.Android => throw new NotImplementedException(),
    # 生成 libsts2hide.so；与参考编译一致的 md5 是 bedfa41c7a304512617c31b3ca3a353b
    ```
 
-2. **放进容器**：把 `libsts2hide.so` 和 `patch_droiddeck_fex.py` 拷到容器的 `/root/sts2hide/`。
+2. **放进容器**：把 `libsts2hide.so` 和 `set_game_preload.py` 拷到容器的 `/root/sts2hide/`。
 
    ```sh
    mkdir -p /root/sts2hide
-   cp libsts2hide.so patch_droiddeck_fex.py /root/sts2hide/
+   cp libsts2hide.so set_game_preload.py /root/sts2hide/
    ```
 
    从电脑传：`adb push <文件> /storage/emulated/0/Android/data/com.droiddeck.launcher/files/`（容器进程可读这个目录；`/sdcard` 通常读不到），然后在容器里从共享存储拷过去；或直接用 `droiddeckctl` 的会话终端。
 
-3. **打补丁**（不改 appid 参数时默认 `2868840`）：
+3. **写入持久化的 per-game 注入**（在容器里跑，不改任何系统脚本）：
 
    ```sh
-   python3 /root/sts2hide/patch_droiddeck_fex.py --appid 2868840
-   python3 -m py_compile /usr/local/bin/droiddeck-fex
+   python3 /root/sts2hide/set_game_preload.py --appid 2868840
+   # 可选：--lib 指定库路径（默认 /root/sts2hide/libsts2hide.so，可重复）
+   #       --show 查看已存配置；--remove 撤掉该 appid 的库
    ```
 
-   多个 appid：`--appid 2868840 --appid 123456` 或 `--appid 2868840,123456`。其他选项：`--lib`（影子库路径）、`--file`（目标脚本）、`--backup`（备份路径）。
+   多个 appid：`--appid 2868840 --appid 123456` 或 `--appid 2868840,123456`。
 
-4. **重启 Steam 会话再进游戏**：`droiddeckctl stop` → `droiddeckctl start steam --wait` → 启动游戏。直接重开游戏进程通常也行，但重启整个会话能验证补丁跨会话生效。
+4. **重启 Steam 会话再进游戏**：`droiddeckctl stop --timeout 60` → `droiddeckctl start steam --wait` → 启动游戏。之后 **App 完全退出重开也不用重做**。
+
+5. （备选，只在本会话调试用）`python3 /root/sts2hide/patch_droiddeck_fex.py --appid 2868840` + `python3 -m py_compile /usr/local/bin/droiddeck-fex`；App 冷启动后会失效，需要重新跑。已装持久化方案时不需要它。
 
 ### 验证
 
 - 探针：`probe/` 用 `dotnet publish -c Release -r linux-x64 --self-contained` 发布，推到容器后用 `/usr/local/bin/droiddeck-fex run -- /tmp/probe/probe` 运行（FEX 下需要 `DOTNET_EnableWriteXorExecute=0`，若 GC 报 `0x8007000E` 再加 `DOTNET_GCHeapHardLimit=0x20000000`）。
   - 修复前：`Directory.Exists(/data)=True`、`File.Exists(/system/build.prop)=True`
   - `LD_PRELOAD=/root/sts2hide/libsts2hide.so` 后：`Directory.Exists(/data)=False`
-- 游戏日志：`NotImplementedException` 0 次、`PlatformTriple` 0 次；RitsuLib 出现 `Applying ... patches`，RandomForeseer 出现 `initialized`；主菜单显示已加载 mod 数（实测 13 个）。
-- 实测跨会话生效：`stop` → `start steam` 后重新 `launch 2868840`，10–12 秒聚焦，日志干净。
+- 游戏日志：`NotImplementedException` 0 次、`PlatformTriple` 0 次；RitsuLib 出现 `Applying ... patches`，RandomForeseer 出现 `initialized`；主菜单显示已加载 mod 数（实测 13 → 15 个）。
+- 进程核对：`for p in /proc/[0-9]*; do grep -q SlayTheSpire2 $p/cmdline 2>/dev/null && grep -c libsts2hide $p/maps; done` 命中 `libsts2hide.so`。
+- 持久化实测：`droiddeckctl app restart`（force-stop 冷启动）→ `start steam --wait` → `launch 2868840 --wait`，日志干净、模组列表正常；`/usr/local/bin/droiddeck-fex` 此时是原版（未被修改）。
+- 会话重启（`stop` → `start steam`）同样正常。
 
 ### 回退
 
 ```sh
+# 1) 撤掉持久化注入（只删该 appid 的库，其余设置保留）
+python3 /root/sts2hide/set_game_preload.py --appid 2868840 --remove
+#    或整份删除（如果没用 App 设置过别的游戏环境变量）：
+#    rm -f /data/user/0/com.droiddeck.launcher/files/game-environment.json
+# 2) 如打过临时补丁，还原启动器
 cp /root/sts2hide-backup/droiddeck-fex.bak /usr/local/bin/droiddeck-fex
+# 3) 删除影子库与工具
 rm -rf /root/sts2hide
 ```
 
+改完重启一次会话（`droiddeckctl stop && droiddeckctl start steam --wait`）让 App 重新发布配置。
+
 ### 注意
 
-- **DroidDeck 更新 / 重装运行时会覆盖 `/usr/local/bin/droiddeck-fex`**，补丁会丢（`/root/sts2hide` 也可能随 rootfs 重装丢失）：重新做「用法」第 1–3 步即可，脚本会识别已打/未打。
-- 只影响被打补丁的 appid 进程；Steam 本体及其他游戏不受影响。
-- 副作用：如果某个游戏自己依赖 `/data` 或 `/system/build.prop`，它可能异常——删掉该 appid 的条件或整段回退即可。
+- **App 完全退出重开（冷启动）不会丢 `set_game_preload.py` 写的配置**（存在 App 私有 filesDir）；但 **App 更新 / 清除数据 / 卸载重装** 会丢 App 数据文件，需要重跑 `set_game_preload.py`。**DroidDeck 更新 / 重装 runtime** 可能覆盖 `/usr/local/bin/*` 并清掉 `/root/sts2hide`：重新做「用法」第 1–3 步即可（脚本幂等）。
+- 不要改 `compatibilitytools.d/.../droiddeck-fex-tool` 或 rootfs `/etc/ld.so.preload`：每次都会被重写。
+- `set_game_preload.py` 的 `--base auto` 依赖运行时的 `LD_PRELOAD`（`droiddeckctl guest` 里就是那三项）；若从别的方式执行发现值不对，用 `--base none` 或 `--base <冒号分隔的原值>` 显式指定。
+- 只影响配置了该 appid 的进程；Steam 本体及其他游戏不受影响。
+- 副作用：如果某个游戏自己依赖 `/data` 或 `/system/build.prop`，它可能异常——`--remove` 撤掉即可。
 - 对真正的 Android（bionic）应用无效，也不需要。
-- 如果新版 MonoMod 的 Android 判定加了别的路径探测，在 `sts2hide.c` 的 `hidden_path()` 里加对应精确路径后重编。
+- 如果新版 MonoMod 的 Android 判定加了别的路径探测，在 `sts2hide.c` 的 `hidden_path()` 里加对应精确路径后重编、重推、重跑第 3 步。
 - 同一游戏之后**新加 mod 不用重做**：`LD_PRELOAD` 是进程级的，进程里所有 Harmony/MonoMod 补丁都受益。
 - 不要走「把 mod 重写成 ARM 兼容」：mod 是 IL/.NET 程序集（架构无关），x86_64 由 FEX 转译执行，问题是 OS 判定不是 CPU 架构。
 
@@ -117,11 +148,11 @@ rm -rf /root/sts2hide
 - DroidDeck 0.8.0085，runtime `ubuntu-r1-rc7`（Ubuntu 26.04.1 LTS variant，glibc）
 - 设备：RedMagic 10 Pro（NX789J），Android 16，arm64
 - 游戏：Slay the Spire 2 v0.115.0（appid 2868840，.NET 9.0.7 自包含）
-- mod：RitsuLib 0.6.24、RandomForeseer 0.20.1
+- mod：RitsuLib 0.6.24、RandomForeseer 0.20.1 等 15 个
 
 ### 许可
 
-本仓库代码使用 MIT 许可（见 `LICENSE`）。补丁在运行时修改 DroidDeck（GPL-3.0）的启动器脚本；本仓库不包含、不重分发 DroidDeck 的任何代码。
+本仓库代码使用 MIT 许可（见 `LICENSE`）。补丁在运行时修改 DroidDeck（GPL-3.0）的启动器脚本或 App 自己的环境设置文件；本仓库不包含、不重分发 DroidDeck 的任何代码。
 
 ---
 
@@ -167,13 +198,29 @@ OSKind.Android => throw new NotImplementedException(),
 
 5. Result: the first Harmony/MonoMod patch that touches `PlatformTriple.Current` explodes, and mod loaders built on it (RitsuLib etc.) fail to initialize. MonoMod.Core is merged into `0Harmony.dll`; there is no standalone DLL to swap.
 
-Ruled out (tested): libgcc preload, `/tmp` noexec, faking `/system` inside the rootfs (the container's `/system` is pinned to the Android host path), editing the Steam `localconfig.vdf` LaunchOptions or `LD_PRELOAD` in `game-environment.json` (Steam / DroidDeck overwrite them), `droiddeckctl env set --persistent LD_PRELOAD=...` (makes the session fail to start).
+Ruled out (tested): libgcc preload, `/tmp` noexec, faking `/system` inside the rootfs (the container's `/system` is pinned to the Android host path), `droiddeckctl env set --persistent LD_PRELOAD=...` (session fails to start, `GUEST_EXIT 141`), editing Steam's `localconfig.vdf` LaunchOptions (Steam rewrites it on exit), hand-editing the guest `/root/.config/droiddeck/game-environment.json` (the App rewrites it on every session start), editing the rootfs `/etc/ld.so.preload` directly (`droiddeck-fex`'s `install_preloads()` rewrites it on every launch), editing `~/.local/share/Steam/compatibilitytools.d/droiddeck-fex/droiddeck-fex-tool` (`/usr/local/bin/steam-compatibility`'s `build_fex_tool()` rewrites it on every launch).
 
 ### Fix
 
 - **`sts2hide.c` → `libsts2hide.so`**: x86_64 `LD_PRELOAD` shim (~17 KB). Hooks `stat/lstat/fstatat/statx/access/faccessat/open/open64/__xstat64/__lxstat64/__fxstatat64/__xstat/__lxstat/__fxstatat` and returns `ENOENT` **only for the exact paths `/data` (trailing slash allowed) and `/system/build.prop`**. Set `STS2HIDE_DEBUG=1` to log hits to stderr.
-- **`patch_droiddeck_fex.py`**: patches `/usr/local/bin/droiddeck-fex` (DroidDeck's per-game launcher python script) so that, right after the `apply_config` line in `game_environment()`, it appends the shim to `env["LD_PRELOAD"]` **for the given appids only**. Idempotent; the first run backs the original up to `/root/sts2hide-backup/droiddeck-fex.bak` (never overwrites an existing backup).
+- **`set_game_preload.py` (recommended, persistent)**: writes `games["<appid>"]["LD_PRELOAD"]` into DroidDeck's own per-game environment store `<filesDir>/game-environment.json` (inside the guest: `/data/user/0/com.droiddeck.launcher/files/game-environment.json`). On every session start the App's `GameEnvironmentStore.publish()` merges the defaults and publishes it to the guest's `/root/.config/droiddeck/game-environment.json`; when a game launches, `droiddeck-fex`'s `game_environment()` → `apply_config()` injects the key for its `SteamAppId`. So it **survives a full App restart (cold start) and a session restart** — nothing under `/usr/local/bin/*` (which the App re-stages) is touched.
+- **`patch_droiddeck_fex.py` (temporary / debugging only, not persistent)**: patches `/usr/local/bin/droiddeck-fex` (DroidDeck's per-game launcher python script) so that, right after the `apply_config` line in `game_environment()`, it appends the shim to `env["LD_PRELOAD"]` **for the given appids only**. Idempotent; the first run backs the original up to `/root/sts2hide-backup/droiddeck-fex.bak` (never overwrites an existing backup). Caveat: **on an App cold start, `SessionFiles.stage()` re-stages `/usr/local/bin/*` according to the `/usr/local/.droiddeck-staged` ledger and reverts the patch** — that is why "restarting the App brings the red error back". Only useful within the current session.
 - **`probe/`**: .NET probe project (net8.0) that confirms `Directory.Exists("/data")` flips from `True` to `False` inside the container.
+
+### Why "reopening the App turned red again" (pitfall log)
+
+| Attempt | Result | Why |
+|---|---|---|
+| Patch `/usr/local/bin/droiddeck-fex` | Works until the App process is fully restarted | On cold start the App re-stages `/usr/local/bin/*` (`SessionFiles.stage()` + `/usr/local/.droiddeck-staged` ledger keyed by `size mtime executable`) |
+| Edit `compatibilitytools.d/droiddeck-fex/droiddeck-fex-tool` | Reverted on every game launch | `/usr/local/bin/steam-compatibility`'s `build_fex_tool()` rewrites it from a template |
+| Edit rootfs `/etc/ld.so.preload` or preload libs | Reverted on every game launch | `droiddeck-fex`'s `install_preloads()` rewrites them |
+| `droiddeckctl env set --persistent LD_PRELOAD=...` | Session fails, `GUEST_EXIT 141` | Conflicts with the native-guest hook |
+| Hand-edit guest `/root/.config/droiddeck/game-environment.json` | Overwritten | The App's `GameEnvironmentStore.publish()` overwrites it |
+| **Write App-private `<filesDir>/game-environment.json`** | **Still works after an App cold start (verified)** | The App treats it as its own settings source and publishes it on every session start |
+
+Measured (2026-12-20): `droiddeckctl app restart` (`am force-stop` + relaunch; `/usr/local/bin/droiddeck-fex` is back to the stock md5 `beb22e0158b561f335e5596d5f0b1eae`) → `start steam --wait` → `launch 2868840`: the FEX process `LD_PRELOAD` contains the (mapped) `/root/sts2hide/libsts2hide.so` and `/proc/<pid>/maps` lists `libsts2hide.so`; `godot.log` shows `NotImplementedException`=0, `PlatformTriple`=0, RitsuLib `Applying 784 patches...`, and the main menu reports 15 mods loaded.
+
+Note: `apply_config` replaces a key **wholesale**, so the `LD_PRELOAD` value must also carry the session's own three entries (`libddsession.so`, `libfakeinput.so`, `libddnatv-hook.so`); `set_game_preload.py`'s `--base auto` (default) copies them from the current guest process environment. Write `/root/sts2hide/libsts2hide.so` in the config; the guest launch chain maps it to `/data/data/com.droiddeck.launcher/files/linuxfs/root/sts2hide/libsts2hide.so`.
 
 ### Usage
 
@@ -190,44 +237,59 @@ Prerequisite: `droiddeckctl` debugging commands (`guest`, ...) must be enabled i
 
    ```sh
    mkdir -p /root/sts2hide
-   cp libsts2hide.so patch_droiddeck_fex.py /root/sts2hide/
+   cp libsts2hide.so set_game_preload.py /root/sts2hide/
    ```
 
    From a PC: `adb push <file> /storage/emulated/0/Android/data/com.droiddeck.launcher/files/` (readable by the container process; `/sdcard` usually is not), then copy from shared storage inside the container, or use a `droiddeckctl` session terminal.
 
-3. **Patch** (defaults to appid `2868840`):
+3. **Write the persistent per-game injection** (inside the container; no system script is modified):
 
    ```sh
-   python3 /root/sts2hide/patch_droiddeck_fex.py --appid 2868840
-   python3 -m py_compile /usr/local/bin/droiddeck-fex
+   python3 /root/sts2hide/set_game_preload.py --appid 2868840
+   # optional: --lib to pick the library (default /root/sts2hide/libsts2hide.so, repeatable)
+   #           --show to print the stored config; --remove to drop the library for that appid
    ```
 
-   Several appids: `--appid 2868840 --appid 123456` or `--appid 2868840,123456`. Other options: `--lib`, `--file`, `--backup`.
+   Several appids: `--appid 2868840 --appid 123456` or `--appid 2868840,123456`.
 
-4. **Restart the Steam session and launch the game**: `droiddeckctl stop` → `droiddeckctl start steam --wait` → launch. Relaunching the game process alone normally works too, but a session restart proves the patch survives across sessions.
+4. **Restart the Steam session and launch the game**: `droiddeckctl stop --timeout 60` → `droiddeckctl start steam --wait` → launch. From then on it keeps working across a **full App restart** without redoing anything.
+
+5. (Alternative, current-session debugging only) `python3 /root/sts2hide/patch_droiddeck_fex.py --appid 2868840` + `python3 -m py_compile /usr/local/bin/droiddeck-fex`; it is reverted by an App cold start and must be re-applied. Not needed once the persistent method is in place.
 
 ### Verify
 
 - Probe: publish `probe/` with `dotnet publish -c Release -r linux-x64 --self-contained`, copy it into the container, run it with `/usr/local/bin/droiddeck-fex run -- /tmp/probe/probe` (under FEX it needs `DOTNET_EnableWriteXorExecute=0`, plus `DOTNET_GCHeapHardLimit=0x20000000` if GC fails with `0x8007000E`).
   - Before: `Directory.Exists(/data)=True`, `File.Exists(/system/build.prop)=True`
   - With `LD_PRELOAD=/root/sts2hide/libsts2hide.so`: `Directory.Exists(/data)=False`
-- Game log: zero `NotImplementedException`, zero `PlatformTriple`; RitsuLib logs `Applying ... patches`, RandomForeseer logs `initialized`; the main menu lists the loaded mods (13 in our test).
-- Verified across a session restart: after `stop` → `start steam`, `launch 2868840` focuses in 10–12 s and the log is clean.
+- Game log: zero `NotImplementedException`, zero `PlatformTriple`; RitsuLib logs `Applying ... patches`, RandomForeseer logs `initialized`; the main menu lists the loaded mods (13 → 15 in our tests).
+- Process check: `for p in /proc/[0-9]*; do grep -q SlayTheSpire2 $p/cmdline 2>/dev/null && grep -c libsts2hide $p/maps; done` finds `libsts2hide.so`.
+- Persistence verified: `droiddeckctl app restart` (force-stop cold start) → `start steam --wait` → `launch 2868840 --wait`: log clean, mod list normal; `/usr/local/bin/droiddeck-fex` is the stock file (unmodified).
+- A session restart (`stop` → `start steam`) works as well.
 
 ### Uninstall
 
 ```sh
+# 1) Drop the persistent injection (removes only the library for that appid, other settings kept)
+python3 /root/sts2hide/set_game_preload.py --appid 2868840 --remove
+#    or delete the whole file (if no other game env settings were made in the App UI):
+#    rm -f /data/user/0/com.droiddeck.launcher/files/game-environment.json
+# 2) If the temporary patch was applied, restore the launcher
 cp /root/sts2hide-backup/droiddeck-fex.bak /usr/local/bin/droiddeck-fex
+# 3) Remove the shim and tools
 rm -rf /root/sts2hide
 ```
 
+Restart the session once afterwards (`droiddeckctl stop && droiddeckctl start steam --wait`) so the App republishes the config.
+
 ### Notes
 
-- **DroidDeck updates / runtime reinstalls overwrite `/usr/local/bin/droiddeck-fex`**, wiping the patch (and may wipe `/root/sts2hide`): just redo steps 1–3.
-- Only the patched appids are affected; Steam itself and other games are untouched.
-- Side effect: a game that genuinely relies on `/data` or `/system/build.prop` may misbehave — drop its appid from the condition or revert.
+- **A full App restart (cold start) does not lose the config written by `set_game_preload.py`** (it lives in the App's private filesDir); however **an App update / clear data / reinstall** wipes App data files — rerun `set_game_preload.py`. **A DroidDeck update / runtime reinstall** may overwrite `/usr/local/bin/*` and wipe `/root/sts2hide`: redo steps 1–3 (the scripts are idempotent).
+- Do not bother editing `compatibilitytools.d/.../droiddeck-fex-tool` or the rootfs `/etc/ld.so.preload`: both are rewritten every launch.
+- `set_game_preload.py`'s `--base auto` relies on the runtime `LD_PRELOAD` (the three entries when run via `droiddeckctl guest`); if the value looks wrong when run another way, pass `--base none` or `--base <colon list>` explicitly.
+- Only the configured appids are affected; Steam itself and other games are untouched.
+- Side effect: a game that genuinely relies on `/data` or `/system/build.prop` may misbehave — undo with `--remove`.
 - Not needed / not effective for real Android (bionic) apps.
-- If a newer MonoMod adds more path probes to its Android check, add those exact paths to `hidden_path()` in `sts2hide.c` and rebuild.
+- If a newer MonoMod adds more path probes to its Android check, add those exact paths to `hidden_path()` in `sts2hide.c`, rebuild, re-copy, rerun step 3.
 - **New mods for the same game need no rework**: `LD_PRELOAD` is process-wide, so every Harmony/MonoMod patch in the game process benefits.
 - Don't try "rewriting the mod for ARM": mods are IL/.NET assemblies (architecture-independent) and x86_64 runs through FEX; the bug is OS detection, not the CPU architecture.
 
@@ -236,8 +298,8 @@ rm -rf /root/sts2hide
 - DroidDeck 0.8.0085, runtime `ubuntu-r1-rc7` (Ubuntu 26.04.1 LTS variant, glibc)
 - Device: RedMagic 10 Pro (NX789J), Android 16, arm64
 - Game: Slay the Spire 2 v0.115.0 (appid 2868840, .NET 9.0.7 self-contained)
-- Mods: RitsuLib 0.6.24, RandomForeseer 0.20.1
+- Mods: RitsuLib 0.6.24, RandomForeseer 0.20.1 and others (15 in total)
 
 ### License
 
-MIT (see `LICENSE`). The patch modifies DroidDeck's (GPL-3.0) launcher script at runtime; this repository contains and redistributes no DroidDeck code.
+MIT (see `LICENSE`). The patch modifies DroidDeck's (GPL-3.0) launcher script or the App's own environment settings file at runtime; this repository contains and redistributes no DroidDeck code.
