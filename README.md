@@ -52,7 +52,7 @@ OSKind.Android => throw new NotImplementedException(),
 
 ### 方案
 
-- **`sts2hide.c` → `libsts2hide.so`**：LD_PRELOAD 影子库（x86_64，17 KB）。hook `stat/lstat/fstatat/statx/access/faccessat/open/open64/__xstat64/__lxstat64/__fxstatat64/__xstat/__lxstat/__fxstatat`，**只对精确路径 `/data`（允许尾斜杠）和 `/system/build.prop` 返回 `ENOENT`**。`STS2HIDE_DEBUG=1` 时向 stderr 打印命中日志。
+- **`sts2hide.c` → `libsts2hide.so`**：LD_PRELOAD 影子库（x86_64，17 KB）。hook `stat/lstat/fstatat/statx/access/faccessat/open/open64/__xstat64/__lxstat64/__fxstatat64/__xstat/__lxstat/__fxstatat`，**只对精确路径 `/data`（允许尾斜杠）和 `/system/build.prop` 返回 `ENOENT`**。`STS2HIDE_DEBUG=1` 时向 stderr 打印命中日志。仓库 `prebuilt/libsts2hide.so` 附同款实测预编译产物（17,088 字节，md5 `bedfa41c7a304512617c31b3ca3a353b`，sha256 `ce26afbce3ebd65edada187a8dd17d5345d6a12ec0cad4cbcf65fae488756618`，校验见 `prebuilt/SHA256SUMS.txt`），不想编译直接用。
 - **`set_game_preload.py`（推荐，持久化）**：往 DroidDeck App 自己的 per-game 环境变量存储 `<filesDir>/game-environment.json`（容器内看是 `/data/user/0/com.droiddeck.launcher/files/game-environment.json`）里写 `games["<appid>"]["LD_PRELOAD"]`。App 每次会话启动都会 `GameEnvironmentStore.publish()` 把它合并默认值后发布到 guest 的 `/root/.config/droiddeck/game-environment.json`，`droiddeck-fex` 启动游戏时 `game_environment()` → `apply_config()` 按 `SteamAppId` 把该键注入游戏进程。所以 **App 完全退出重开（冷启动）、会话重启都还在**；不碰任何会被 App 重新 stage 的 `/usr/local/bin/*` 脚本。
 - **`patch_droiddeck_fex.py`（临时/调试用，不持久）**：给容器里的 `/usr/local/bin/droiddeck-fex`（DroidDeck 的游戏启动器 python 脚本）打补丁——在 `game_environment()` 的 `apply_config` 一行之后，**按 appid** 给 `env["LD_PRELOAD"]` 追加影子库路径。幂等；首次运行把原文件备份到 `/root/sts2hide-backup/droiddeck-fex.bak`（不覆盖已有备份）。注意：**App 冷启动时 `SessionFiles.stage()` 会按 `/usr/local/.droiddeck-staged` 清单重新 stage `/usr/local/bin/*`，补丁会被还原**——这是“App 完全退出后重开又红了”的原因。只适合当次会话内调试。
 - **`probe/`**：.NET 探针工程（net8.0），用来在容器里验证 `Directory.Exists("/data")` 从 `True` 变成 `False`。
@@ -82,6 +82,8 @@ OSKind.Android => throw new NotImplementedException(),
    sh build.sh
    # 生成 libsts2hide.so；与参考编译一致的 md5 是 bedfa41c7a304512617c31b3ca3a353b
    ```
+
+   没有 gcc / 不想编译：直接用仓库里的 `prebuilt/libsts2hide.so`（在手机上实测过的同款产物，sha256 对照 `prebuilt/SHA256SUMS.txt`），跳过这一步。
 
 2. **放进容器**：把 `libsts2hide.so` 和 `set_game_preload.py` 拷到容器的 `/root/sts2hide/`。
 
@@ -202,7 +204,7 @@ Ruled out (tested): libgcc preload, `/tmp` noexec, faking `/system` inside the r
 
 ### Fix
 
-- **`sts2hide.c` → `libsts2hide.so`**: x86_64 `LD_PRELOAD` shim (~17 KB). Hooks `stat/lstat/fstatat/statx/access/faccessat/open/open64/__xstat64/__lxstat64/__fxstatat64/__xstat/__lxstat/__fxstatat` and returns `ENOENT` **only for the exact paths `/data` (trailing slash allowed) and `/system/build.prop`**. Set `STS2HIDE_DEBUG=1` to log hits to stderr.
+- **`sts2hide.c` → `libsts2hide.so`**: x86_64 `LD_PRELOAD` shim (~17 KB). Hooks `stat/lstat/fstatat/statx/access/faccessat/open/open64/__xstat64/__lxstat64/__fxstatat64/__xstat/__lxstat/__fxstatat` and returns `ENOENT` **only for the exact paths `/data` (trailing slash allowed) and `/system/build.prop`**. Set `STS2HIDE_DEBUG=1` to log hits to stderr. A prebuilt copy verified on device is in `prebuilt/libsts2hide.so` (17,088 bytes, md5 `bedfa41c7a304512617c31b3ca3a353b`, sha256 `ce26afbce3ebd65edada187a8dd17d5345d6a12ec0cad4cbcf65fae488756618`, see `prebuilt/SHA256SUMS.txt`) — use it directly if you don't want to compile.
 - **`set_game_preload.py` (recommended, persistent)**: writes `games["<appid>"]["LD_PRELOAD"]` into DroidDeck's own per-game environment store `<filesDir>/game-environment.json` (inside the guest: `/data/user/0/com.droiddeck.launcher/files/game-environment.json`). On every session start the App's `GameEnvironmentStore.publish()` merges the defaults and publishes it to the guest's `/root/.config/droiddeck/game-environment.json`; when a game launches, `droiddeck-fex`'s `game_environment()` → `apply_config()` injects the key for its `SteamAppId`. So it **survives a full App restart (cold start) and a session restart** — nothing under `/usr/local/bin/*` (which the App re-stages) is touched.
 - **`patch_droiddeck_fex.py` (temporary / debugging only, not persistent)**: patches `/usr/local/bin/droiddeck-fex` (DroidDeck's per-game launcher python script) so that, right after the `apply_config` line in `game_environment()`, it appends the shim to `env["LD_PRELOAD"]` **for the given appids only**. Idempotent; the first run backs the original up to `/root/sts2hide-backup/droiddeck-fex.bak` (never overwrites an existing backup). Caveat: **on an App cold start, `SessionFiles.stage()` re-stages `/usr/local/bin/*` according to the `/usr/local/.droiddeck-staged` ledger and reverts the patch** — that is why "restarting the App brings the red error back". Only useful within the current session.
 - **`probe/`**: .NET probe project (net8.0) that confirms `Directory.Exists("/data")` flips from `True` to `False` inside the container.
@@ -232,6 +234,8 @@ Prerequisite: `droiddeckctl` debugging commands (`guest`, ...) must be enabled i
    sh build.sh
    # produces libsts2hide.so; the reference build's md5 is bedfa41c7a304512617c31b3ca3a353b
    ```
+
+   No gcc / don't want to compile: use `prebuilt/libsts2hide.so` from this repo (the same artifact built and tested on the device; compare its sha256 with `prebuilt/SHA256SUMS.txt`) and skip this step.
 
 2. **Copy into the container** to `/root/sts2hide/`:
 

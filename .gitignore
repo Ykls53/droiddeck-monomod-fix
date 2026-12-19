@@ -1,4 +1,4 @@
-libsts2hide.so
+/libsts2hide.so
 __pycache__/
 probe/bin/
 probe/obj/
