@@ -1,0 +1,5 @@
+libsts2hide.so
+__pycache__/
+probe/bin/
+probe/obj/
+*.patchtmp
