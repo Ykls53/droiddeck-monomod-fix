@@ -1,0 +1,12 @@
+{
+  "_readme": "\u5B9A\u5236\u5F00\u5C40 Mod \u914D\u7F6E\u6587\u4EF6\u3002\u8BF7\u52FF\u624B\u52A8\u4FEE\u6539\u3002",
+  "version": "1.0",
+  "characters": {},
+  "presets": [
+    {
+      "name": "CONFIG_PRESET_CURRENT_DEFAULT",
+      "characters": {}
+    }
+  ],
+  "activePresetIndex": 0
+}

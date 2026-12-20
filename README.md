@@ -150,6 +150,15 @@ rm -rf /root/sts2hide
 - 同一游戏之后**新加 mod 不用重做**：`LD_PRELOAD` 是进程级的，进程里所有 Harmony/MonoMod 补丁都受益。
 - 不要走「把 mod 重写成 ARM 兼容」：mod 是 IL/.NET 程序集（架构无关），x86_64 由 FEX 转译执行，问题是 OS 判定不是 CPU 架构。
 
+### 附：另一个和本修复无关的坑（mod 初始化期碰游戏本地化）
+
+本仓库的 shim 只修 MonoMod 的平台误判。2026-12-20 在杀戮尖塔2 v0.115.0 上还踩到另一类问题，记在这里方便后来人：
+
+- **症状**：启用 CustomStart（定制开局，工坊 3777919172，v0.6.3）后游戏在启动时直接消失；`godot.log` 停在 `Calling initializer method of type CustomStartCode.ModInitializer` 之后再无输出；`/root/.local/share/SlayTheSpire2/sentry/pending/` 多出 SIGSEGV dump。PC（v0.111.1）同 mod 正常。
+- **不是传输，也不是 mod 冲突**：手机与 PC 的 mod 三个文件逐字节一致（md5 同）；手机上 24 个 mod 全开，只要 mod 目录里预置一份合法的 `CustomStartConfig.json` 就能完整加载（补丁装上、主菜单配置按钮出现）。
+- **触发点**：`CustomStartConfig.json` 不存在（或 `presets` 为空）时，`ConfigManager.Load()` 走「创建默认配置」分支 → `RecoverActiveSlot()` → `L("CONFIG_PRESET_CURRENT_DEFAULT")` → `new LocString("characters", key).GetRawText()`。此时游戏自己的 `LocManager.Initialize()` 还没跑（它在 `OneTimeInitialization.ExecuteEssential`，晚于 `ExecuteVeryEarly` → `ModManager.Initialize` 里的 mod 初始化），`LocManager.Instance == null`。PC 上这里抛 NRE 被 mod 的 `catch` 兜住；手机上同一行直接 SIGSEGV（RIP 在 .NET JIT 匿名代码页，栈帧返回地址全在 .NET 匿名区；.NET 9.0.7；`LocString`/`LocTable` 0.111.1 与 0.115.0 逐行一致，`LocManager` 只多了阿拉伯语相关）。另外 DroidDeck 给游戏注入了 PC 上没有的 `DOTNET_EnableWriteXorExecute=0`、`DOTNET_GCRegionRange=800000000`。
+- **绕过**：把一份合法配置放到 `CustomStart.dll` 同目录的 `CustomStartConfig.json`（无论本地 mod 还是创意工坊目录，`GetConfigPath()` 都是「程序集同目录」）——`extras/customstart/CustomStartConfig.json` 是 PC 生成的种子（一个空 preset），实测能正常加载。该文件会带来一条非致命的 `ERROR ... looks like a mod manifest but is missing the 'id' field`（PC 同样有，可忽略）。
+
 ### 已测试环境
 
 - DroidDeck 0.8.0085，runtime `ubuntu-r1-rc7`（Ubuntu 26.04.1 LTS variant，glibc）
@@ -306,6 +315,15 @@ Restart the session once afterwards (`droiddeckctl stop && droiddeckctl start st
   4. launch the game: `godot.log` shows zero `NotImplementedException`, RitsuLib `Applying ... patches`, and the mod count on the main menu is normal.
 - **New mods for the same game need no rework**: `LD_PRELOAD` is process-wide, so every Harmony/MonoMod patch in the game process benefits.
 - Don't try "rewriting the mod for ARM": mods are IL/.NET assemblies (architecture-independent) and x86_64 runs through FEX; the bug is OS detection, not the CPU architecture.
+
+### Appendix: a different DroidDeck pitfall (not fixed by this shim)
+
+The shim here only fixes the MonoMod platform misdetection. On 2026-12-20 we hit a second, unrelated failure on Slay the Spire 2 v0.115.0 and record it for whoever comes next:
+
+- **Symptom**: enabling Custom Start (workshop 3777919172, v0.6.3) makes the game vanish during startup; `godot.log` ends right after `Calling initializer method of type CustomStartCode.ModInitializer`; a SIGSEGV dump appears under `/root/.local/share/SlayTheSpire2/sentry/pending/`. The same mod works on PC (v0.111.1).
+- **Not a transfer problem, not a mod conflict**: the three mod files on the phone are byte-identical to the PC workshop copies; with all 24 mods enabled, the phone loads fine once a valid `CustomStartConfig.json` is already present (patches installed, main-menu config button present).
+- **Trigger**: when `CustomStartConfig.json` is missing (or `presets` is empty), `ConfigManager.Load()` takes the "create default config" branch → `RecoverActiveSlot()` → `L("CONFIG_PRESET_CURRENT_DEFAULT")` → `new LocString("characters", key).GetRawText()`. At that moment the game's own `LocManager.Initialize()` has not run yet (it lives in `OneTimeInitialization.ExecuteEssential`, after the mod initialization inside `ExecuteVeryEarly` → `ModManager.Initialize`), so `LocManager.Instance == null`. On PC this raises an NRE that the mod's `catch` swallows; on the phone the same line becomes a native SIGSEGV (RIP in a .NET JIT anonymous page, stack return addresses all in .NET anonymous regions; .NET 9.0.7; `LocString`/`LocTable` identical between 0.111.1 and 0.115.0, `LocManager` only gained Arabic-language bits). DroidDeck also injects `DOTNET_EnableWriteXorExecute=0` and `DOTNET_GCRegionRange=800000000`, which the PC does not have.
+- **Workaround**: put a valid config at `CustomStartConfig.json` next to `CustomStart.dll` (both local mods and workshop content — `GetConfigPath()` is assembly-relative). `extras/customstart/CustomStartConfig.json` is the PC-generated seed (one empty preset); it loads normally (verified). The file also triggers one non-fatal `ERROR ... looks like a mod manifest but is missing the 'id' field` (same on PC, ignore).
 
 ### Tested on
 
