@@ -1,5 +1,7 @@
 # droiddeck-monomod-fix
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 [中文](#中文) | [English](#english)
 
 Fix for MonoMod/Harmony-based mod loaders in **DroidDeck** (Steam on Android, FEX-Emu x86_64 container): MonoMod misdetects the container as Android and throws `NotImplementedException`, so every Harmony patch fails and mods never load. A tiny `LD_PRELOAD` shim makes the game process see `/data` and `/system/build.prop` as missing, so MonoMod takes the normal Linux path. The shim is enabled **per game, persistently**, through DroidDeck's own per-game environment store — it survives a full App restart and a session restart.
