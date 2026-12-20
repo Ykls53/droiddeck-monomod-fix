@@ -168,7 +168,7 @@ rm -rf /root/sts2hide
 
 ### 许可
 
-本仓库代码使用 MIT 许可（见 `LICENSE`）。补丁在运行时修改 DroidDeck（GPL-3.0）的启动器脚本或 App 自己的环境设置文件；本仓库不包含、不重分发 DroidDeck 的任何代码。
+本仓库代码使用 MITNC-1.0 许可（MIT + No Claude，见 `LICENSE`）。补丁在运行时修改 DroidDeck（GPL-3.0）的启动器脚本或 App 自己的环境设置文件；本仓库不包含、不重分发 DroidDeck 的任何代码。
 
 ---
 
@@ -334,4 +334,4 @@ The shim here only fixes the MonoMod platform misdetection. On 2026-12-20 we hit
 
 ### License
 
-MIT (see `LICENSE`). The patch modifies DroidDeck's (GPL-3.0) launcher script or the App's own environment settings file at runtime; this repository contains and redistributes no DroidDeck code.
+MITNC-1.0 (MIT + No Claude, see `LICENSE`). The patch modifies DroidDeck's (GPL-3.0) launcher script or the App's own environment settings file at runtime; this repository contains and redistributes no DroidDeck code.
